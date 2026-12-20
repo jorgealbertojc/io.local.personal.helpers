@@ -204,8 +204,10 @@ os apt-update            # alias for "update"
    `--force-confdef` and `--force-confold` for conffile handling and
    always including phased updates.
 6. When apt reports that any package was upgraded, newly installed, or
-   removed, refresh the Opera ffmpeg shared library symlink pointing
-   at the snap-installed Chromium build.
+   removed, or when Opera's ffmpeg setup is broken, restore Opera's
+   bundled `libffmpeg.so` if it was replaced by a symlink, install
+   `chromium-ffmpeg` if needed, and copy its newest `libffmpeg.so` to
+   `opera-stable/lib_extra/libffmpeg.so`.
 7. Invalidate the sudo timestamp so the cached credential does not
    linger after the command finishes.
 
@@ -353,11 +355,20 @@ io.local.personal.helpers/
   for install/upgrade operations where a package might be missing from
   the repository; it has no effect on refreshing the package index.
 
-- **Opera ffmpeg link isolated in a private helper.** The source path
-  for the Chromium snap's `libffmpeg.so` cannot be discovered reliably
-  at runtime, so it is hardcoded. A failure there is logged as a
-  warning and does not abort the update, since the update itself
-  already succeeded.
+- **Opera ffmpeg codecs sourced from `chromium-ffmpeg`.** The
+  Chromium snap's `libffmpeg.so` now requires GLIBC 2.43 and cannot be
+  loaded on Ubuntu 24.04 (GLIBC 2.39), which breaks H.264/AAC playback
+  in Opera. The `chromium-ffmpeg` snap ships the same proprietary codecs
+  built for core24 and compatible with the host glibc. The newest
+  snapshot is selected dynamically. The library is copied as a regular
+  file into Opera's `lib_extra` directory (searched first via RPATH)
+  instead of replacing the package-managed `libffmpeg.so`, so it
+  survives Opera upgrades, snap refreshes, and keeps dpkg ownership
+  intact. If an older version of this tool left a symlink at Opera's
+  package-managed `libffmpeg.so`, `opera-stable` is reinstalled to
+  restore the original file. A failure there is logged as a warning
+  and does not abort the update, since the update itself already
+  succeeded.
 
 - **Exit code conventions.** `0` for success, `1` for a command that
   ran but failed, `2` for usage errors (no arguments, unknown command).

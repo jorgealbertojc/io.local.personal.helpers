@@ -8,8 +8,8 @@ Implements the apt-based system update workflow exposed through
 3. Run `apt update` non-interactively.
 4. List the packages that are upgradable.
 5. Run `apt upgrade` non-interactively, reusing the same password.
-6. If any package was actually changed, refresh the Opera ffmpeg
-   shared library symlink.
+6. If any package was actually changed, configure Opera's ffmpeg codecs
+   from the Chromium ffmpeg content snap.
 
 All subprocess output is written to a log file under /tmp. Failures
 dump the log to stderr so the user can diagnose the problem without
@@ -125,8 +125,10 @@ def run_apt_update(verbose: bool = False) -> int:
             verbose=verbose,
         )
 
-        if rc_upgrade == 0 and _packages_were_changed(upgrade_output):
-            print("Configuring Opera ffmpeg library...")
+        if rc_upgrade == 0 and _should_configure_opera_ffmpeg(
+            _packages_were_changed(upgrade_output)
+        ):
+            print("Configuring Opera ffmpeg libraries...")
             _link_opera_ffmpeg(password, log, verbose=verbose)
 
         if rc_upgrade != 0:
@@ -207,27 +209,114 @@ def _packages_were_changed(output: str) -> bool:
     return False
 
 
+_OPERA_DIR = Path("/usr/lib/x86_64-linux-gnu/opera-stable")
+_OPERA_FFMPEG = _OPERA_DIR / "libffmpeg.so"
+_OPERA_EXTRA_FFMPEG = _OPERA_DIR / "lib_extra" / "libffmpeg.so"
+_CHROMIUM_FFMPEG_SNAP = Path("/snap/chromium-ffmpeg/current")
+
+
+def _should_configure_opera_ffmpeg(changed: bool) -> bool:
+    """Return True when Opera's ffmpeg setup must be (re)applied.
+
+    Repairs unconditionally when Opera's package-managed libffmpeg.so
+    was replaced by a symlink (the legacy setup), when the codec
+    library in ``lib_extra`` is missing or still a symlink, or when the
+    ``chromium-ffmpeg`` snap is not installed. Also runs after any apt
+    upgrade changed packages.
+    """
+    if not _OPERA_DIR.is_dir():
+        return False
+    if changed or not _CHROMIUM_FFMPEG_SNAP.exists():
+        return True
+    if _OPERA_FFMPEG.is_symlink():
+        return True
+    return not _OPERA_EXTRA_FFMPEG.is_file() or _OPERA_EXTRA_FFMPEG.is_symlink()
+
+
 def _link_opera_ffmpeg(
     password: str,
     log: ExecutionLog,
     verbose: bool = False,
 ) -> None:
-    """Recreate the Opera ffmpeg shared library symlink.
+    """Make a codec-enabled libffmpeg available to Opera.
 
-    Snap-installed Chromium places its libffmpeg.so at a path that
-    cannot be discovered reliably at runtime, so the source path is
-    hardcoded. A failure here is logged as a warning and does not
-    abort the update workflow.
+    The Chromium snap's ``libffmpeg.so`` is built on core26 and requires
+    GLIBC 2.43, which Ubuntu 24.04 (GLIBC 2.39) cannot load. Loading it
+    even prevents Opera from starting. The ``chromium-ffmpeg`` snap
+    provides the same proprietary codecs built for core24 (GLIBC 2.38)
+    and compatible with Opera.
+
+    Two things are repaired:
+
+    1. If Opera's package-managed ``libffmpeg.so`` is a symlink (left
+       by older versions of this tool), Opera is reinstalled to restore
+       the original file.
+    2. The newest ``libffmpeg.so`` from the ``chromium-ffmpeg`` snap is
+       copied as a regular file to ``opera-stable/lib_extra``, which
+       Opera's RPATH searches before its own directory. Using a copy
+       rather than a symlink keeps it working across snap refreshes,
+       and not touching Opera's package files keeps dpkg ownership
+       intact.
+
+    Failures are logged as warnings and do not abort the update.
     """
-    link_cmd = [
+    if not _OPERA_DIR.is_dir():
+        return
+
+    if _OPERA_FFMPEG.is_symlink():
+        print("Restoring Opera's bundled ffmpeg library...")
+        reinstall_cmd = [
+            "sudo", "-S", "-p", "",
+            "env", "DEBIAN_FRONTEND=noninteractive",
+            "apt-get",
+            "-o", "Dpkg::Options::=--force-confdef",
+            "-o", "Dpkg::Options::=--force-confold",
+            "install", "--reinstall", "-y", "opera-stable",
+        ]
+        rc, _ = run_sudo_and_stream(
+            password, reinstall_cmd, log=log, verbose=verbose
+        )
+        if rc != 0:
+            log.write("Warning: could not restore Opera libffmpeg.so.\n")
+
+    if not _CHROMIUM_FFMPEG_SNAP.exists():
+        print("Installing chromium-ffmpeg snap...")
+        install_cmd = [
+            "sudo", "-S", "-p", "",
+            "snap", "install", "chromium-ffmpeg",
+        ]
+        rc, _ = run_sudo_and_stream(
+            password, install_cmd, log=log, verbose=verbose
+        )
+        if rc != 0:
+            log.write("Warning: chromium-ffmpeg snap installation failed.\n")
+            return
+
+    candidates = sorted(
+        (
+            path
+            for path in _CHROMIUM_FFMPEG_SNAP.rglob("libffmpeg.so")
+            if path.is_file()
+        ),
+        key=lambda path: path.parent.parent.name,
+    )
+    if not candidates:
+        log.write("Warning: no libffmpeg.so found in chromium-ffmpeg snap.\n")
+        return
+
+    source = candidates[-1]
+    log.write(f"Using Opera ffmpeg library: {source}\n")
+
+    install_cmd = [
         "sudo", "-S", "-p", "",
-        "ln", "-vsf",
-        "/snap/chromium/current/usr/lib/chromium-browser/libffmpeg.so",
-        "/usr/lib/x86_64-linux-gnu/opera-stable/libffmpeg.so",
+        "install", "-D", "-m", "0644",
+        str(source), str(_OPERA_EXTRA_FFMPEG),
     ]
-    rc, _ = run_sudo_and_stream(password, link_cmd, log=log, verbose=verbose)
+    rc, _ = run_sudo_and_stream(
+        password, install_cmd, log=log, verbose=verbose
+    )
     if rc != 0:
-        log.write("Warning: Opera ffmpeg link command failed.\n")
+        log.write("Warning: Opera ffmpeg install command failed.\n")
 
 
 def _report_failure(message: str, log_path: Path) -> None:
